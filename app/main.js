@@ -288,10 +288,19 @@ async function fetchSave(game) {
 
 /* ---------- the files of a downloaded game ---------- */
 const recordFile = id => file('manifests', id + '.json');
+const siteRecord = id => path.join('manifests', id + '.site.json');
 async function record(id) {
   const files = await games.snapshot(gameFolder(id));
   fs.mkdirSync(path.dirname(recordFile(id)), { recursive: true });
   write(path.join('manifests', id + '.json'), files);
+}
+/** Keep what the site manifest said, and the hash of each rewritten file, for the next update. */
+function saveSiteState(id, result) {
+  const name = siteRecord(id);
+  if (result && result.mode === 'incremental') {
+    fs.mkdirSync(path.dirname(file(name)), { recursive: true });
+    write(name, { version: result.version, files: result.files, local: result.local });
+  } else fs.rmSync(file(name), { force: true });
 }
 
 function browse(id) {
@@ -332,10 +341,15 @@ async function install(id) {
     fs.rmSync(fresh, { recursive: true, force: true });
     fs.mkdirSync(path.dirname(folder), { recursive: true });
     const fetch = (address, options) => net.fetch(address, options);
+    let synced = null;
     if (game.kind === 'program') await games.installProgram(fetch, game, fresh, progress);
-    else await games.copySite(fetch, game.url, fresh, progress);
+    else {
+      const old = fs.existsSync(folder) ? folder : null;
+      synced = await games.syncSite(fetch, game.url, fresh, progress, old, read(siteRecord(id), null));
+    }
     fs.rmSync(folder, { recursive: true, force: true });   // the old copy stays until the new one is whole
     fs.renameSync(fresh, folder);
+    if (game.kind !== 'program') saveSiteState(id, synced);
     library[id] = { game: { ...game, waiting: false }, at: Date.now() };
     write('library.json', library);
     await record(id);
@@ -356,6 +370,7 @@ async function uninstall(id) {
   if (answer.response !== 0) return {};
   fs.rmSync(gameFolder(id), { recursive: true, force: true });
   fs.rmSync(recordFile(id), { force: true });
+  fs.rmSync(file(siteRecord(id)), { force: true });
   delete library[id];
   write('library.json', library);
   tell();
@@ -371,9 +386,11 @@ async function refreshCopy(game) {
   try {
     fs.rmSync(fresh, { recursive: true, force: true });
     const stop = AbortSignal.timeout(20000);
-    await games.copySite((address, options) => net.fetch(address, { ...options, signal: stop }), game.url, fresh, () => {});
+    const old = fs.existsSync(folder) ? folder : null;
+    const result = await games.syncSite((address, options) => net.fetch(address, { ...options, signal: stop }), game.url, fresh, () => {}, old, read(siteRecord(game.id), null));
     fs.rmSync(folder, { recursive: true, force: true });
     fs.renameSync(fresh, folder);
+    saveSiteState(game.id, result);
     library[game.id] = { game: { ...game, waiting: false }, at: Date.now() };
     write('library.json', library);
     await record(game.id);
